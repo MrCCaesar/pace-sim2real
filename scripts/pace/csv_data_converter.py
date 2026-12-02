@@ -13,20 +13,32 @@ from pathlib import Path
 import torch
 
 
-def _columns(header, legs, wheels):
+def _columns(header, legs, wheels, *, task_groups):
     if not header or len(set(header)) != len(header):
         raise ValueError("Empty or duplicate CSV header")
     indices = {field: i for i, field in enumerate(header)}
     if "time_s" not in indices:
         raise ValueError("Missing time_s")
     recorded = {field.rsplit(".", 1)[0] for field in header if "." in field}
-    unknown = recorded.difference(legs, wheels)
+    unknown = recorded.difference(*task_groups)
     if unknown or not recorded:
         raise ValueError(f"Unknown or empty joint selection: {sorted(unknown)}")
-    groups = [[joint for joint in order if joint in recorded] for order in (legs, wheels)]
+    groups = [list(legs), list(wheels)]
+    missing = [name for names in groups for name in names if name not in recorded]
+    if missing:
+        raise ValueError(f"Missing declared CSV joints: {', '.join(missing)}")
+    missing_columns = [
+        f"{name}.{suffix}"
+        for names, field in zip(groups, ("joint_q", "joint_dq"), strict=True)
+        for name in names
+        for suffix in (field, field + "_des", "feedback_valid")
+        if f"{name}.{suffix}" not in indices
+    ]
+    if missing_columns:
+        raise ValueError(f"Missing required CSV columns: {', '.join(missing_columns)}")
     signals = {}
     flags = {}
-    for names, field, key in zip(groups, ("q", "dq"), ("dof_pos", "dof_vel"), strict=True):
+    for names, field, key in zip(groups, ("joint_q", "joint_dq"), ("dof_pos", "dof_vel"), strict=True):
         if names:
             for suffix, output in ((field, key), (field + "_des", "des_" + key)):
                 signals[output] = [indices[f"{name}.{suffix}"] for name in names]
@@ -44,11 +56,11 @@ def _number(row, col, header, line, *, signal=False):
     raise ValueError(f"CSV line {line}: invalid {header[col]}") from None
 
 
-def _read(path, legs, wheels):
+def _read(path, legs, wheels, *, task_groups):
     with path.open(encoding="utf-8-sig", newline="") as stream:
         reader = csv.reader(stream, strict=True)
         header = next(reader, [])
-        groups, signals, flags = _columns(header, legs, wheels)
+        groups, signals, flags = _columns(header, legs, wheels, task_groups=task_groups)
         values = {key: [] for key in signals}
         times, lines = [], []
         leading = trailing = total = 0
@@ -108,14 +120,15 @@ def main(argv=None):
 
     from gymnasium.error import Error as GymError
 
-    from pace_sim2real.utils.collection_contracts import resolve_joint_groups
+    from pace_sim2real.utils.collection_contracts import reference_groups, resolve_joint_groups
     from pace_sim2real.utils.paths import ISAAC_COLLECTION_FILENAME
     from pace_sim2real.utils.sample_period import load_recording_task, resolve_sample_period
 
     try:
         cfg = load_recording_task(args.task)
-        legs, wheels = resolve_joint_groups(cfg.sim2real)
-        data, groups, lines, (total, leading, trailing) = _read(args.csv, legs, wheels)
+        task_groups = resolve_joint_groups(cfg.sim2real)
+        legs, wheels = reference_groups(cfg.sim2real)
+        data, groups, lines, (total, leading, trailing) = _read(args.csv, legs, wheels, task_groups=task_groups)
         task_dt = cfg.sim.dt * cfg.decimation
         dt = resolve_sample_period(data["time"], task_dt, lines)
         output = args.csv.parent / (args.output or ISAAC_COLLECTION_FILENAME)

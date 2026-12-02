@@ -127,9 +127,18 @@ uv run python scripts/pace/fit.py --task "$task" env.sim2real.data_dir=mujoco_0.
 
 ## 从实机 CSV 转换参考数据
 
-每行对应一个控制周期。`time_s` 单位为秒，每个记录关节需要 `<关节名>.feedback_valid`，位置关节需要 `q/q_des`（rad），速度关节需要 `dq/dq_des`（rad/s）。字段均以关节名和点号为前缀。任务配置决定物理量和输出列序。默认在 CSV 旁生成 `chirp_data.pt`，已有文件时用 `--output wheels.pt` 另存。首尾无效反馈可裁去，保留段中间缺反馈会报告源行和关节。
+每行对应一个控制周期。`time_s` 单位为秒，每个选中关节需要 `<关节名>.feedback_valid`，位置关节需要 `<关节名>.joint_q/joint_q_des`（rad），速度关节需要 `<关节名>.joint_dq/joint_dq_des`（rad/s）；每个字段均以完整关节名和点号为前缀。它们分别保存为原有的 `dof_pos/des_dof_pos` 和 `dof_vel/des_dof_vel`，`time` 保留原始时间。旧 `q/q_des/dq/dq_des` 信号列不作自动回退；旧 CSV 须另备新表头版本，转换器不会改写源文件。
 
-以下模拟样例的四个轮名属于 X3mini，采样周期为 2 ms。转换器会打印实际参考列序和周期，拟合时将这些值传给同一任务。
+转换前，在 `--task` 对应环境的 `sim2real` 配置中设置 `reference_leg_order` 和 `reference_wheel_order`：每组 `None` 选择该组全部任务关节，`[]` 不输出该组，非空列表按声明顺序输出。两组不能同时为空；声明关节或其必需列缺失会报错。转换器从注册任务读取配置，不接受命令尾部的 Hydra 覆盖。拟合应使用与转换时相同的参考关节声明。
+
+默认在 CSV 旁生成 `chirp_data.pt`，已有文件时用 `--output wheels.pt` 另存。仅选中关节的反馈参与首尾裁剪及保留段缺口检查；未选合法关节的反馈和信号不会影响输出。未知任务关节、重复表头和错误行宽仍报错。
+
+以下模拟样例的四个轮名属于 X3mini，采样周期为 2 ms。运行前须在 X3mini 的 `sim2real` 配置中设置以下两项，并确保输入使用新信号列名（历史文件如为旧列名，请先另备新表头副本，再将下方 `csv` 指向该副本）。转换器会打印实际参考列序和周期，拟合时将这些值传给同一任务。
+
+```python
+reference_leg_order = []
+reference_wheel_order = ["LF_WHEEL", "RF_WHEEL", "LH_WHEEL", "RH_WHEEL"]
+```
 
 ```bash
 csv=data/Isaac-Pace-Sevnce-X5-v0/motor_sweep_simulated/data.csv
@@ -143,7 +152,7 @@ uv run python scripts/pace/fit.py --task "$task" --num_envs 2 --visualizer none 
 
 ## 实机数据操作流程
 
-以下示例使用 X3mini 的一次四轮扫频记录。请从仓库根目录开始，在同一个 Bash 会话中依次执行四步。
+以下示例使用 X3mini 的一次四轮扫频记录。先按上节将任务的参考组设为仅四轮，并准备使用 `joint_dq/joint_dq_des` 新列名的 CSV；下方路径须指向该输入所在目录。请从仓库根目录开始，在同一个 Bash 会话中依次执行四步。
 
 **1. 转换 CSV。** 指定采集时的机器人任务。转换器在 CSV 同目录生成 `chirp_data.pt`，并打印保留帧数、关节列序和控制周期。本例保留 9,999 帧，只有四列轮速，周期为 0.002 s。
 
