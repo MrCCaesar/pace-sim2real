@@ -287,6 +287,28 @@ uv run tensorboard --logdir logs/pace-sim2real
 - `--mean_name mean_010.pt` 可单独查看该代分布均值。均值只用于诊断，因此不能与 `--plot_trajectory` 或 `--result_name` 合用。
 - TensorBoard 每代记录参数直方图、当代最佳候选参数、搜索分布均值、共享延迟、评分差距和分组 RMSE。拟合结束前也可打开日志查看收敛过程。
 
+### 跨机器人实例统计辨识参数
+
+将同型号机器人在相同辨识流程下得到的结果放入同一任务目录，例如
+`logs/pace-sim2real/Isaac-Pace-Sevnce-X3mini-v0/best_results/`，各文件命名为
+`best_result_x3_001.pt`、`best_result_x3_002.pt` 等。
+
+```bash
+.venv/bin/python scripts/pace/compute_statics.py \
+  --task Isaac-Pace-Sevnce-X3mini-v0 --folder_name best_results \
+  --joint_groups HAA HFE KFE WHEEL
+```
+
+脚本读取目录直接包含的全部 `best_result_*.pt`，按大小写敏感的关节名称后缀匹配。
+同一后缀的所有机器人、所有匹配关节原始参数值合并后，按“后缀 × 参数”输出
+`count mean variance max min`。方差为总体方差（除以 N），共享 `delay` 跳过并提示；
+轮关节没有的 `encoder_bias` 不补零。统计保留原始参数的符号和单位，方差单位为原单位的平方。
+
+`--joint_groups` 默认 `HAA HFE KFE WHEEL`，也可仅指定 `WHEEL` 等后缀。各文件入选的完整参数名称集合必须一致，
+顺序可以不同；参数缺失、无匹配后缀或无效数据会报错，不输出部分统计表。重复后缀去重，重叠后缀分别统计。
+省略 `--folder_name` 时选择含匹配文件的最新目录；优先当前日志根目录，必要时回退到历史
+`logs/pace/<任务名>/`。可用 `PACE_ROOT` 更换项目根目录。整个统计过程在 CPU 上执行，无需启动仿真。
+
 ## 文献、许可与贡献
 
 PACE 的原始工作来自苏黎世联邦理工学院机器人系统实验室。研究中使用本方法时，请引用 F. Bjelonic、F. Tischhauser 和 M. Hutter 于 2026 年发表的论文。[期刊论文](https://doi.org/10.1177/02783649261459628) · [开放获取版本](https://arxiv.org/abs/2509.06342)

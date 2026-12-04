@@ -72,6 +72,7 @@ tests/
 !/tests/
 /tests/*
 !/tests/test_task_organization.py
+!/tests/test_compute_statics.py
 
 # Docker history
 .isaac-lab-docker-history
