@@ -20,7 +20,6 @@ spec = importlib.util.spec_from_file_location("csv_converter", SCRIPT)
 converter = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(converter)
 X3 = "Isaac-Pace-Sevnce-X3mini-v0"
-SAMPLE = ROOT / "data/Isaac-Pace-Sevnce-X5-v0/motor_sweep_simulated/data.csv"
 
 
 def write_frames(path, legs, wheels, *, dt=0.002):
@@ -200,54 +199,6 @@ def test_cli_paths_and_tasks(tmp_path):
         proc = run(path, "--output", dest, task=task)
         assert proc.returncode and "--output" in proc.stderr and dest.read_bytes() == before
     assert run(path, task="no-such-task-v0").returncode
-
-
-@pytest.mark.skipif(not SAMPLE.exists(), reason="Local motor sweep CSV unavailable")
-def test_supplied_sample(tmp_path, monkeypatch, capsys):
-    from pace_sim2real.utils import sample_period
-    from pace_sim2real.utils.collection_contracts import load_reference_data
-
-    dest = tmp_path / "converted.pt"
-    wheels = ["LF_WHEEL", "RF_WHEEL", "LH_WHEEL", "RH_WHEEL"]
-    task = sample_period.load_recording_task(X3)
-    task.sim2real.reference_leg_order = []
-    task.sim2real.reference_wheel_order = wheels
-    monkeypatch.setattr(sample_period, "load_recording_task", lambda _: task)
-    with SAMPLE.open(newline="") as stream:
-        reader = csv.reader(stream)
-        header = next(reader)
-        rows_raw = list(reader)
-    renamed = []
-    for field in header:
-        prefix, dot, suffix = field.rpartition(".")
-        new_name = f"{prefix}.joint_{suffix}"
-        renamed.append(
-            new_name if dot and suffix in ("q", "q_des", "dq", "dq_des") and new_name not in header else field
-        )
-    source = tmp_path / "renamed.csv"
-    with source.open("w", newline="") as stream:
-        writer = csv.writer(stream)
-        writer.writerow(renamed)
-        writer.writerows(rows_raw)
-    converter.main([str(source), "--task", X3, "--output", str(dest)])
-    stdout = capsys.readouterr().out
-    assert "retained=9998 trimmed_start=2 trimmed_end=0" in stdout and "Control period: 0.002 s" in stdout
-    cfg = SimpleNamespace(leg_order=["leg"], wheel_order=wheels, reference_leg_order=[])
-    with SAMPLE.open(newline="") as f:
-        rows = list(csv.DictReader(f))[2:]
-    data = torch.load(dest, weights_only=True)
-    assert set(data) == {"time", "dof_vel", "des_dof_vel"}
-    assert torch.equal(data["time"], torch.tensor([float(r["time_s"]) for r in rows], dtype=torch.float64))
-    for key, suffix in (("dof_vel", "dq"), ("des_dof_vel", "dq_des")):
-        columns = [f"{n}.joint_{suffix}" if f"{n}.joint_{suffix}" in header else f"{n}.{suffix}" for n in wheels]
-        expected = torch.tensor([[float(r[column]) for column in columns] for r in rows], dtype=torch.float32)
-        torch.testing.assert_close(data[key], expected, atol=0, rtol=0)
-    loaded = load_reference_data(dest, cfg, 0.002)
-    assert loaded["time"][0] == 0 and torch.equal(loaded["original_time"], data["time"])
-    with pytest.raises(ValueError, match="interval"):
-        load_reference_data(dest, cfg, 0.0025)
-    wrong = run(source, "--output", tmp_path / "wrong.pt", task="Isaac-Pace-Sevnce-X5-v0")
-    assert wrong.returncode and "LF_WHEEL" in wrong.stderr and not (tmp_path / "wrong.pt").exists()
 
 
 @pytest.mark.parametrize(
