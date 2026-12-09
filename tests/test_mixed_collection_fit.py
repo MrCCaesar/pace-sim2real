@@ -1190,3 +1190,389 @@ def test_subset_keeps_default_mechanics_and_restores_each_drive(monkeypatch):
         robot.write_joint_position_to_sim_index.call_args.kwargs["position"],
         torch.tensor([[0.55, 3.0, 2.0, 4.0]]).repeat(2, 1),
     )
+
+
+@pytest.mark.parametrize(
+    "legs, wheels, num_samples, mode",
+    [
+        (["l0", "l1"], ["w0"], 7, "full_broadcast"),
+        (["l0", "l1"], ["w0"], 6, "chunked"),
+        (["l0", "l1"], [], 7, "stepwise"),
+        ([], ["w0", "w1"], 7, "full_broadcast"),
+    ],
+)
+def test_optimizer_microbatched_tell_matches_exact_objective_and_preserves_inputs(
+    tmp_path, monkeypatch, legs, wheels, num_samples, mode
+):
+    optimizer = load_module("pace_microbatch_optimizer", "src/pace_sim2real/optim/cma_es.py")
+    plotter = load_module("pace_microbatch_plot", "scripts/pace/plot_trajectory.py")
+    monkeypatch.setattr(optimizer, "_TELL_MAX_ELEMENTS", 10)
+    population = 4
+    gen = torch.Generator().manual_seed(123)
+    data = {"time": torch.arange(num_samples, dtype=torch.float64) * 0.01}
+    if legs:
+        data["dof_pos"] = torch.randn((num_samples, len(legs)), generator=gen)
+        data["des_dof_pos"] = torch.zeros_like(data["dof_pos"])
+    if wheels:
+        data["dof_vel"] = torch.randn((num_samples, len(wheels)), generator=gen)
+        data["des_dof_vel"] = torch.zeros_like(data["dof_vel"])
+
+    num_joints = len(legs) + len(wheels)
+    k = 3 * num_joints + len(legs) + 1
+    bounds = torch.zeros((k, 2))
+    if legs:
+        bounds[3 * num_joints : 3 * num_joints + len(legs), 0] = -0.2
+        bounds[3 * num_joints : 3 * num_joints + len(legs), 1] = 0.2
+    settings: dict[str, Any] = {"dt": 0.01}
+    if not legs:
+        settings.update(
+            task_leg_order=["held_leg"],
+            task_wheel_order=list(wheels),
+            hold_positions={"held_leg": 0.0},
+            hold_velocities={},
+            delay_actuator_groups={"drive": ["held_leg", *wheels]},
+        )
+    opt = optimizer.CMAESOptimizer(
+        bounds,
+        population,
+        str(tmp_path),
+        legs + wheels,
+        1,
+        data,
+        "cpu",
+        leg_order=legs,
+        wheel_order=wheels,
+        position_error_scale=[1.5, 2.5][: len(legs)] if legs else 1.0,
+        velocity_error_scale=[2.0, 3.0][: len(wheels)] if wheels else 1.0,
+        position_weight=2.0,
+        velocity_weight=3.0,
+        reference_settings=settings,
+    )
+    sim_pos_f64 = (
+        torch.randn((population, num_samples, len(legs)), generator=gen, dtype=torch.float64) if legs else None
+    )
+    sim_vel_f64 = (
+        torch.randn((population, num_samples, len(wheels)), generator=gen, dtype=torch.float64) if wheels else None
+    )
+    orig_pos = sim_pos_f64.clone() if sim_pos_f64 is not None else None
+    orig_vel = sim_vel_f64.clone() if sim_vel_f64 is not None else None
+    # Use float32 for normal modes and float64 on the full_broadcast path to verify caller immutability.
+    sim_pos = None if sim_pos_f64 is None else (sim_pos_f64 if mode == "full_broadcast" else sim_pos_f64.float())
+    sim_vel = None if sim_vel_f64 is None else (sim_vel_f64 if mode == "full_broadcast" else sim_vel_f64.float())
+    real_pos = data["dof_pos"].double().unsqueeze(0).expand(population, -1, -1) if legs else None
+    real_vel = data["dof_vel"].double().unsqueeze(0).expand(population, -1, -1) if wheels else None
+    if mode != "full_broadcast":
+        real_pos = real_pos.clone().float() if real_pos is not None else None
+        real_vel = real_vel.clone().float() if real_vel is not None else None
+
+    bias = opt.sim_params[:, opt.bias_idx].clone()
+    try:
+        if mode == "full_broadcast":
+            opt.tell(sim_pos, real_pos, sim_dof_vel=sim_vel, real_dof_vel=real_vel)
+        elif mode == "chunked":
+            for start, end in ((0, 2), (2, 5), (5, num_samples)):
+                opt.tell(
+                    None if sim_pos is None else sim_pos[:, start:end],
+                    None if real_pos is None else real_pos[:, start:end],
+                    sim_dof_vel=None if sim_vel is None else sim_vel[:, start:end],
+                    real_dof_vel=None if real_vel is None else real_vel[:, start:end],
+                )
+        else:
+            for t in range(num_samples):
+                opt.tell(
+                    None if sim_pos is None else sim_pos[:, t],
+                    None if real_pos is None else real_pos[:, t],
+                    sim_dof_vel=None if sim_vel is None else sim_vel[:, t],
+                    real_dof_vel=None if real_vel is None else real_vel[:, t],
+                )
+        if mode == "full_broadcast":
+            if orig_pos is not None:
+                assert torch.equal(sim_pos, orig_pos)
+            if orig_vel is not None:
+                assert torch.equal(sim_vel, orig_vel)
+        expected_sq = torch.zeros((population, num_joints), dtype=torch.float64)
+        if legs:
+            assert sim_pos is not None and real_pos is not None
+            q_ref = sim_pos - bias[:, None, :]
+            expected_sq[:, : len(legs)] = (q_ref.double() - real_pos.double()).square().sum(dim=1)
+        if wheels:
+            assert sim_vel is not None and real_vel is not None
+            expected_sq[:, len(legs) :] = (sim_vel.double() - real_vel.double()).square().sum(dim=1)
+        torch.testing.assert_close(opt.squared_errors, expected_sq, rtol=1e-12, atol=1e-12)
+        opt.evolve()
+    finally:
+        opt.close()
+
+    loaded = plotter.load_result(opt.log_dir / "best_result.pt")
+    idx = loaded["candidate_index"]
+    if legs:
+        assert sim_pos is not None
+        torch.testing.assert_close(loaded["sim_dof_pos"], (sim_pos[idx] - bias[idx]).float())
+    if wheels:
+        assert sim_vel is not None
+        torch.testing.assert_close(loaded["sim_dof_vel"], sim_vel[idx].float())
+
+
+def test_optimizer_microbatched_tell_rejects_late_nonfinite_atomically(tmp_path, monkeypatch):
+    optimizer = load_module("pace_atomic_microbatch_opt", "src/pace_sim2real/optim/cma_es.py")
+    monkeypatch.setattr(optimizer, "_TELL_MAX_ELEMENTS", 8)
+    data = {
+        "time": torch.arange(5, dtype=torch.float64) * 0.01,
+        "dof_pos": torch.zeros(5, 1),
+        "des_dof_pos": torch.zeros(5, 1),
+        "dof_vel": torch.zeros(5, 1),
+        "des_dof_vel": torch.zeros(5, 1),
+    }
+    opt = optimizer.CMAESOptimizer(
+        torch.zeros(8, 2),
+        2,
+        str(tmp_path),
+        ["leg", "wheel"],
+        2,
+        data,
+        "cpu",
+        leg_order=["leg"],
+        wheel_order=["wheel"],
+        reference_settings={"dt": 0.01},
+    )
+    try:
+        opt.tell(
+            torch.ones(2, 5, 1),
+            torch.zeros(2, 5, 1),
+            sim_dof_vel=torch.ones(2, 5, 1),
+            real_dof_vel=torch.zeros(2, 5, 1),
+        )
+        opt.evolve()
+        gen0_score = opt.best_result["score"]
+
+        # Commit first 2 valid steps of generation 1, then reject a late-microbatch NaN atomically.
+        opt.tell(
+            torch.zeros(2, 2, 1),
+            torch.zeros(2, 2, 1),
+            sim_dof_vel=torch.zeros(2, 2, 1),
+            real_dof_vel=torch.zeros(2, 2, 1),
+        )
+        saved_sq = opt.squared_errors.clone()
+        saved_pos = opt.sim_dof_pos_buffer.clone()
+        saved_vel = opt.sim_dof_vel_buffer.clone()
+
+        bad_vel = torch.zeros(2, 3, 1)
+        bad_vel[1, 2, 0] = float("nan")
+        with pytest.raises(ValueError, match="Nonfinite"):
+            opt.tell(
+                torch.full((2, 3, 1), 9.0),
+                torch.zeros(2, 3, 1),
+                sim_dof_vel=bad_vel,
+                real_dof_vel=torch.zeros(2, 3, 1),
+            )
+        assert opt.scores_counter == 2
+        assert torch.equal(opt.squared_errors, saved_sq)
+        assert torch.equal(opt.sim_dof_pos_buffer, saved_pos)
+        assert torch.equal(opt.sim_dof_vel_buffer, saved_vel)
+
+        # Verify stride-0 broadcast reference fast path also rejects late NaN atomically.
+        bad_ref_base = torch.zeros(3, 1, dtype=torch.float64)
+        bad_ref_base[2, 0] = float("inf")
+        bad_ref = bad_ref_base.unsqueeze(0).expand(2, -1, -1)
+        assert bad_ref.stride(0) == 0
+        with pytest.raises(ValueError, match="Nonfinite"):
+            opt.tell(torch.zeros(2, 3, 1), bad_ref, sim_dof_vel=torch.zeros(2, 3, 1), real_dof_vel=torch.zeros(2, 3, 1))
+        assert opt.scores_counter == 2
+        assert torch.equal(opt.squared_errors, saved_sq)
+    finally:
+        opt.close()
+
+    saved = torch.load(opt.log_dir / "best_result.pt", weights_only=True)
+    assert saved["generation"] == 0 and saved["score"] == gen0_score
+
+
+def test_chunked_fit_reference_matches_objective_and_rejects_faults_across_chunks(tmp_path):
+    import os
+    import subprocess
+
+    script = """
+import importlib.util
+from pathlib import Path
+from types import SimpleNamespace as NS
+import sys
+import torch
+from pace_sim2real.optim import CMAESOptimizer
+
+def load_mod(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+fit = load_mod("fit_chunk_test", "scripts/pace/fit.py")
+plotter = load_mod("plot_chunk_test", "scripts/pace/plot_trajectory.py")
+fit._ROLLOUT_CHUNK_ELEMENTS = 8  # batch=2, num_joints=2 -> chunk_steps=2
+
+def make_env(num_samples, fault, subset_velocity_only=False):
+    pos_type = type("JointPositionAction", (), {"__module__": "isaaclab.envs.mdp.actions.joint_actions"})
+    vel_type = type("JointVelocityAction", (), {"__module__": "isaaclab.envs.mdp.actions.joint_actions"})
+    pos_act, vel_act = pos_type(), vel_type()
+    pos_act._joint_names, pos_act.action_dim, pos_act.cfg = ["leg"], 1, NS(asset_name="robot")
+    vel_act._joint_names, vel_act.action_dim, vel_act.cfg = ["wheel"], 1, NS(asset_name="robot")
+    q, v = torch.zeros(2, 2), torch.zeros(2, 2)
+    drive = NS(
+        joint_indices=slice(None),
+        encoder_bias=torch.zeros(2, 2),
+        cfg=NS(delay_mode="command", max_delay=0),
+        update_encoder_bias=lambda value: None,
+        update_time_lags=lambda value: None,
+        reset=lambda ids: None,
+    )
+    robot = NS(
+        num_joints=2,
+        joint_names=["leg", "wheel"],
+        actuators={"joints": drive},
+        data=NS(
+            joint_pos=NS(torch=q),
+            joint_vel=NS(torch=v),
+            default_joint_pos=NS(torch=torch.zeros_like(q)),
+            default_joint_vel=NS(torch=torch.zeros_like(v)),
+        ),
+    )
+    robot.write_joint_armature_to_sim_index = lambda **kwargs: None
+    robot.write_joint_friction_coefficient_to_sim_index = lambda **kwargs: None
+    robot.write_joint_position_to_sim_index = lambda position, **kwargs: q.copy_(position)
+    robot.write_joint_velocity_to_sim_index = lambda velocity, **kwargs: v.copy_(velocity)
+    sim2real = NS(
+        leg_order=["leg"],
+        wheel_order=["wheel"],
+        reference_leg_order=[] if subset_velocity_only else None,
+        reference_wheel_order=None,
+        reference_delay_mode="command",
+    )
+    env = NS(
+        device="cpu",
+        num_envs=2,
+        step_dt=0.01,
+        physics_dt=0.01,
+        _sim_step_counter=0,
+        cfg=NS(decimation=1, sim2real=sim2real, sim=NS(dt=0.01, use_newton_actuators=False)),
+        scene={"robot": robot},
+        sim=NS(is_running=lambda: True),
+        action_manager=NS(
+            active_terms=["leg", "wheel"], get_term=lambda name: {"leg": pos_act, "wheel": vel_act}[name]
+        ),
+    )
+    def reset():
+        env._sim_step_counter = 0
+        q.zero_(); v.zero_()
+    def step(actions):
+        env._sim_step_counter += 1
+        k = env._sim_step_counter
+        q[:, 0] = torch.tensor([float(k), float(k) + 1.0])
+        v[:, 1] = torch.tensor([2.0 * k, 2.0 * k + 1.0])
+        if fault == "early_chunk" and k == 1:
+            q[1, 0] = float("nan")
+        if fault == "last_chunk" and k == num_samples - 1:
+            v[0, 1] = float("nan")
+        if fault == "final" and k == num_samples:
+            q[1, 0] = float("nan")
+        if fault == "held_joint" and k == 1:
+            q[0, 0] = float("nan")
+        terminated = torch.tensor([fault == "termination" and k == 4, False])
+        return None, None, terminated, torch.zeros(2, dtype=torch.bool), None
+    env.reset, env.step = reset, step
+    return env
+
+# 1. Valid multi-chunk rollouts (non-divisible T=5 and exact-multiple T=4)
+for num_samples in (5, 4):
+    env = make_env(num_samples, None)
+    data = {
+        "time": torch.arange(num_samples, dtype=torch.float64) * 0.01,
+        "dof_pos": torch.zeros(num_samples, 1),
+        "des_dof_pos": torch.zeros(num_samples, 1),
+        "dof_vel": torch.zeros(num_samples, 1),
+        "des_dof_vel": torch.zeros(num_samples, 1),
+    }
+    opt = CMAESOptimizer(
+        torch.zeros(8, 2), 2, sys.argv[1], ["leg", "wheel"], 1, data, "cpu",
+        leg_order=["leg"], wheel_order=["wheel"], reference_settings={"dt": 0.01},
+    )
+    chunk_sizes = []
+    orig_tell = opt.tell
+    def spy_tell(sim_pos, real_pos, *, sim_dof_vel=None, real_dof_vel=None):
+        chunk_sizes.append(sim_pos.shape[1])
+        return orig_tell(sim_pos, real_pos, sim_dof_vel=sim_dof_vel, real_dof_vel=real_dof_vel)
+    opt.tell = spy_tell
+    try:
+        fit.fit_reference(env, data, opt)
+    finally:
+        opt.close()
+    assert chunk_sizes == ([2, 2, 1] if num_samples == 5 else [2, 2]), chunk_sizes
+    loaded = plotter.load_result(opt.log_dir / "best_result.pt")
+    expected_q = torch.arange(num_samples, dtype=torch.float32).unsqueeze(1)
+    expected_v = (2.0 * torch.arange(num_samples, dtype=torch.float32)).unsqueeze(1)
+    torch.testing.assert_close(loaded["sim_dof_pos"], expected_q)
+    torch.testing.assert_close(loaded["sim_dof_vel"], expected_v)
+
+# 2. Multi-chunk fault rejection (early chunk, last chunk, post-step final on T=5 and T=4, termination)
+for num_samples, fault in ((5, "early_chunk"), (5, "last_chunk"), (5, "final"), (4, "final"), (5, "termination")):
+    env = make_env(num_samples, fault)
+    data = {
+        "time": torch.arange(num_samples, dtype=torch.float64) * 0.01,
+        "dof_pos": torch.zeros(num_samples, 1),
+        "des_dof_pos": torch.zeros(num_samples, 1),
+        "dof_vel": torch.zeros(num_samples, 1),
+        "des_dof_vel": torch.zeros(num_samples, 1),
+    }
+    opt = CMAESOptimizer(
+        torch.zeros(8, 2), 2, sys.argv[1], ["leg", "wheel"], 1, data, "cpu",
+        leg_order=["leg"], wheel_order=["wheel"], reference_settings={"dt": 0.01},
+    )
+    try:
+        try:
+            fit.fit_reference(env, data, opt)
+        except RuntimeError:
+            assert opt.iteration_counter == 0 and opt.best_result is None
+            assert not (opt.log_dir / "best_result.pt").exists()
+            assert opt.scores_counter < opt.num_samples
+            if fault == "termination":
+                assert env._sim_step_counter == 4
+        else:
+            raise AssertionError(f"Expected RuntimeError for {fault}")
+    finally:
+        opt.close()
+
+# 3. Subset velocity-only multi-chunk rollout + held-joint NaN rejection
+for fault in (None, "held_joint"):
+    env = make_env(5, fault, subset_velocity_only=True)
+    data = {
+        "time": torch.arange(5, dtype=torch.float64) * 0.01,
+        "dof_vel": torch.zeros(5, 1),
+        "des_dof_vel": torch.zeros(5, 1),
+    }
+    opt = CMAESOptimizer(
+        torch.zeros(4, 2), 2, sys.argv[1], ["wheel"], 1, data, "cpu",
+        leg_order=[], wheel_order=["wheel"], reference_settings={"dt": 0.01},
+    )
+    try:
+        if fault is None:
+            fit.fit_reference(env, data, opt)
+            loaded = plotter.load_result(opt.log_dir / "best_result.pt")
+            assert loaded["schema_version"] == 3 and "sim_dof_pos" not in loaded
+        else:
+            try:
+                fit.fit_reference(env, data, opt)
+            except RuntimeError:
+                assert opt.iteration_counter == 0 and opt.best_result is None
+            else:
+                raise AssertionError("Expected held-joint NaN to fail")
+    finally:
+        opt.close()
+"""
+    environment = dict(os.environ)
+    environment.pop("OMNI_KIT_ACCEPT_EULA", None)
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        cwd=ROOT,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

@@ -60,6 +60,8 @@ from pace_sim2real.utils.collection_contracts import (
 from pace_sim2real.utils.subset_control import SubsetControl
 
 _SEED = 42
+# Cap each float32 rollout chunk buffer at ~32 MiB (64 MiB for positions + velocities).
+_ROLLOUT_CHUNK_ELEMENTS = 8 * 1024 * 1024
 
 
 def _fit_dt(env_cfg) -> float:
@@ -214,7 +216,7 @@ def _replay_joint_actions(base):
 
 @torch.inference_mode()
 def fit_reference(env, data, opt, *, control=None):
-    """Replay prepacked commands and score each completed rollout as one batch."""
+    """Replay prepacked commands and score each completed rollout in bounded chunks."""
     base = getattr(env, "unwrapped", env)
     dt = _fit_dt(base.cfg)
     if base.cfg.sim.use_newton_actuators:
@@ -246,9 +248,26 @@ def fit_reference(env, data, opt, *, control=None):
         control.check_delay(opt.bounds[opt.delay_idx, 1])
     actions = pack_actions(mapping, pos, vel)
     actions = actions.unsqueeze(1).expand(-1, batch, -1)
-    # Reuse full-state buffers across generations; include the post-step final state.
-    positions = torch.empty((count + 1, batch, robot.num_joints), device=base.device)
+    leg_ids_t = torch.tensor(leg_ids, dtype=torch.long, device=base.device) if legs else None
+    wheel_ids_t = torch.tensor(wheel_ids, dtype=torch.long, device=base.device) if wheels else None
+    chunk_steps = min(count, max(1, _ROLLOUT_CHUNK_ELEMENTS // max(1, batch * robot.num_joints)))
+    # Reuse bounded chunk buffers across generations; check post-step final state separately.
+    positions = torch.empty((chunk_steps, batch, robot.num_joints), device=base.device)
     velocities = torch.empty_like(positions)
+
+    def flush_chunk(chunk_start: int, length: int) -> None:
+        if not (torch.isfinite(positions[:length]).all() & torch.isfinite(velocities[:length]).all()):
+            raise RuntimeError("Nonfinite fitting state")
+        end = chunk_start + length
+        sim_pos = positions[:length].index_select(2, leg_ids_t).transpose(0, 1) if leg_ids_t is not None else None
+        sim_vel = velocities[:length].index_select(2, wheel_ids_t).transpose(0, 1) if wheel_ids_t is not None else None
+        opt.tell(
+            sim_pos,
+            measured_positions[:, chunk_start:end] if legs else None,
+            sim_dof_vel=sim_vel,
+            real_dof_vel=measured_velocities[:, chunk_start:end] if measured_velocities is not None else None,
+        )
+
     while True:
         env.reset()
         if control:
@@ -266,6 +285,8 @@ def fit_reference(env, data, opt, *, control=None):
         else:
             opt.update_simulator(robot, leg_ids + wheel_ids, initial, initial_wheel_velocity=initial_velocity)
         origin = base._sim_step_counter
+        chunk_start = 0
+        slot = 0
         with _replay_joint_actions(base):
             for step, timestamp in enumerate(timestamps):
                 if not base.sim.is_running():
@@ -273,21 +294,20 @@ def fit_reference(env, data, opt, *, control=None):
                 elapsed = (base._sim_step_counter - origin) * dt
                 if abs(elapsed - timestamp) > 1e-7 + 1e-5 * abs(elapsed):
                     raise ValueError("Reference time does not match actual simulation time")
-                positions[step].copy_(robot.data.joint_pos.torch)
-                velocities[step].copy_(robot.data.joint_vel.torch)
+                positions[slot].copy_(robot.data.joint_pos.torch)
+                velocities[slot].copy_(robot.data.joint_vel.torch)
+                slot += 1
                 result = env.step(actions[step])
                 if len(result) == 5 and (result[2] | result[3]).any():
                     raise RuntimeError("Environment terminated/reset during fitting")
-        positions[-1].copy_(robot.data.joint_pos.torch)
-        velocities[-1].copy_(robot.data.joint_vel.torch)
-        if not (torch.isfinite(positions).all() & torch.isfinite(velocities).all()):
+                if slot == chunk_steps and step + 1 < count:
+                    flush_chunk(chunk_start, slot)
+                    chunk_start += slot
+                    slot = 0
+        # Validate the post-step final state before committing the last rollout chunk.
+        if not (torch.isfinite(robot.data.joint_pos.torch).all() & torch.isfinite(robot.data.joint_vel.torch).all()):
             raise RuntimeError("Nonfinite fitting state")
-        opt.tell(
-            positions[:-1, :, leg_ids].permute(1, 0, 2),
-            measured_positions,
-            sim_dof_vel=velocities[:-1, :, wheel_ids].permute(1, 0, 2) if wheels else None,
-            real_dof_vel=measured_velocities,
-        )
+        flush_chunk(chunk_start, slot)
         opt.evolve()
         if opt.finished():
             break

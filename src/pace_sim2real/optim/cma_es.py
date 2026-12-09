@@ -19,6 +19,9 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 from torch.utils.tensorboard.summary import histogram, scalar
 
+# Cap temporary float64 scoring buffers in tell() at ~32 MiB per micro-batch.
+_TELL_MAX_ELEMENTS = 4 * 1024 * 1024
+
 
 def _error_scale(value: float | list[float], width: int, name: str, device: torch.device) -> torch.Tensor:
     if isinstance(value, list) and len(value) != width:
@@ -150,9 +153,10 @@ class CMAESOptimizer:
         self.stop_reason = None
         self.scores_buffer = torch.zeros((max_iteration, population_size), device=self.device)
         self.sim_params_buffer = []
-        self.sim_dof_pos_buffer = torch.empty((population_size, self.num_samples, num_legs), device=self.device)
+        # Time-major [T, P, J] layout keeps chunked buffer writes contiguous.
+        self.sim_dof_pos_buffer = torch.empty((self.num_samples, population_size, num_legs), device=self.device)
         self.sim_dof_vel_buffer = torch.empty(
-            (population_size, self.num_samples, len(self.wheel_order)), device=self.device
+            (self.num_samples, population_size, len(self.wheel_order)), device=self.device
         )
         self.squared_errors = torch.zeros((population_size, num_joints), device=self.device, dtype=torch.float64)
         self.scores = torch.zeros(population_size, device=self.device, dtype=torch.float64)
@@ -188,8 +192,8 @@ class CMAESOptimizer:
     def tell(self, sim_dof_pos, real_dof_pos, *, sim_dof_vel=None, real_dof_vel=None):
         """Accumulate a sample [P,J] or trajectory chunk [P,T,J].
 
-        Validate the complete chunk before changing buffers. Batched input keeps
-        host synchronization and double-precision reduction outside simulation loops.
+        Validate the complete chunk before changing buffers. Micro-batching bounds
+        temporary double-precision scoring buffers independent of chunk length.
         """
         response = sim_dof_pos if self.leg_order else sim_dof_vel
         if response is None or response.ndim not in (2, 3):
@@ -208,27 +212,54 @@ class CMAESOptimizer:
             groups.append((sim_dof_vel, real_dof_vel, num_wheels))
         elif any(x is not None and x.numel() for x in (sim_dof_vel, real_dof_vel)):
             raise ValueError("Pure-position task received wheel data")
+        time_major = []
+        finite = torch.ones((), dtype=torch.bool, device=self.device)
         for simulated, measured, width in groups:
             expected = (population, count, width) if batched else (population, width)
             if simulated is None or measured is None or simulated.shape != expected or measured.shape != expected:
                 raise ValueError("Response shape must match population and joint group")
             if simulated.device != self.device or measured.device != self.device:
                 raise ValueError("Response device must match optimizer")
-            if not (torch.isfinite(simulated).all() & torch.isfinite(measured).all()):
-                raise ValueError("Nonfinite response")
-        samples = slice(self.scores_counter, self.scores_counter + count)
+            sim_t = simulated.transpose(0, 1) if batched else simulated.unsqueeze(0)
+            meas_t = measured.transpose(0, 1) if batched else measured.unsqueeze(0)
+            step = max(1, _TELL_MAX_ELEMENTS // max(1, population * width))
+            for start in range(0, count, step):
+                finite &= torch.isfinite(sim_t[start : start + step]).all()
+            if meas_t.stride(1) == 0:
+                # Broadcast reference shares one row across the population; validate it once.
+                ref_step = max(1, _TELL_MAX_ELEMENTS // max(1, width))
+                for start in range(0, count, ref_step):
+                    finite &= torch.isfinite(meas_t[start : start + ref_step, 0, :]).all()
+            else:
+                for start in range(0, count, step):
+                    finite &= torch.isfinite(meas_t[start : start + step]).all()
+            time_major.append((sim_t, meas_t, step))
+        if not finite.item():
+            raise ValueError("Nonfinite response")
+        base_t = self.scores_counter
+        group_idx = 0
         if num_legs:
-            q = sim_dof_pos if batched else sim_dof_pos.unsqueeze(1)
-            measured_q = real_dof_pos if batched else real_dof_pos.unsqueeze(1)
-            q = q - self.sim_params[:, None, self.bias_idx]
-            self.sim_dof_pos_buffer[:, samples] = q
-            self.squared_errors[:, :num_legs] += (q.double() - measured_q.double()).square().sum(dim=1)
+            sim_t, meas_t, step = time_major[group_idx]
+            group_idx += 1
+            bias = self.sim_params[:, self.bias_idx]
+            for start in range(0, count, step):
+                end = min(start + step, count)
+                q_sub = sim_t[start:end] - bias
+                self.sim_dof_pos_buffer[base_t + start : base_t + end].copy_(q_sub)
+                diff = q_sub.to(dtype=torch.float64, copy=True)
+                diff.sub_(meas_t[start:end])
+                diff.square_()
+                self.squared_errors[:, :num_legs] += diff.sum(dim=0)
         if num_wheels:
-            assert sim_dof_vel is not None and real_dof_vel is not None
-            v = sim_dof_vel if batched else sim_dof_vel.unsqueeze(1)
-            measured_v = real_dof_vel if batched else real_dof_vel.unsqueeze(1)
-            self.sim_dof_vel_buffer[:, samples] = v
-            self.squared_errors[:, num_legs:] += (v.double() - measured_v.double()).square().sum(dim=1)
+            sim_t, meas_t, step = time_major[group_idx]
+            for start in range(0, count, step):
+                end = min(start + step, count)
+                v_sub = sim_t[start:end]
+                self.sim_dof_vel_buffer[base_t + start : base_t + end].copy_(v_sub)
+                diff = v_sub.to(dtype=torch.float64, copy=True)
+                diff.sub_(meas_t[start:end])
+                diff.square_()
+                self.squared_errors[:, num_legs:] += diff.sum(dim=0)
         self.scores_counter += count
 
     def evolve(self):
@@ -361,9 +392,9 @@ class CMAESOptimizer:
             delay_seconds=math.floor(delay) * self.settings["dt"],
         )
         if self.leg_order:
-            result["sim_dof_pos"] = self.sim_dof_pos_buffer[index].detach().cpu().clone()
+            result["sim_dof_pos"] = self.sim_dof_pos_buffer[:, index].detach().cpu().clone()
         if self.wheel_order:
-            result["sim_dof_vel"] = self.sim_dof_vel_buffer[index].detach().cpu().clone()
+            result["sim_dof_vel"] = self.sim_dof_vel_buffer[:, index].detach().cpu().clone()
         return result
 
     def finished(self):
