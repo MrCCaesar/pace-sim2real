@@ -68,3 +68,63 @@
 ## 开放问题与建议
 
 S1–S5 已随整体规格获批，包括入选参数集合不一致时报错、空组报错和参数专用校验。后续 Plan、Implement、Verify 均已依次获批并完成，A1–A6 通过，见 verification.md。当前无开放设计问题。不涉及新的物理模型或重大架构/技术选择，沿用既有 ADR 0010/0013。
+
+---
+
+## 演进规格：将统计结果保存至指定 CSV 文件（Approved，2026-12-09）
+
+状态：Approved（Specify 于 2026-12-09 获用户“批准”，批准演进规格 S6–S8、A7–A10 与接口契约并授权进入 Plan；不构成 Implement 授权）。本次演进保留 S1–S5 的全部统计与输入规则，扩展可选 CSV 导出能力（已正式取代既有 `interfaces.md` 中“不增加 CSV/JSON 导出选项”的限制）。
+
+### S6：可选 CSV 输出入口与路径校验（R7、R8、R10、R11）
+
+- 在 `scripts/pace/compute_statics.py` 的 CLI 新增可选参数 `--output`（默认 `None`），不影响既有 `--task`、`--folder_name`、`--joint_groups`、`PACE_ROOT` 及目录解析规则（S1–S3 零变更）。
+- 未传 `--output` 时，保持 S4 原有完整终端文本输出，行为与基线完全一致。
+- 传入 `--output` 时，路径按进程当前工作目录解析并支持 `~` 展开（独立于 `PACE_ROOT` 与选中运行目录），并执行以下校验：
+  - 拒绝空字符串及以路径分隔符（`/` 或 `\`）结尾的字符串；
+  - 要求文件扩展名不区分大小写为 `.csv`（同时拒绝无主文件名的裸 `.csv`）；
+  - 通过 `os.path.lexists(path)` 预检目标路径是否已存在（覆盖普通文件、已有目录及符号链接含悬空链接）；若已存在，立即报错拒绝，不覆盖、不删除、不创建任何目录。
+- 所有路径格式、目标已存在、输入读取、校验或统计错误均沿用现有 CLI 错误契约：向 stderr 输出定位信息、stdout 为空、退出码 `2`。
+
+### S7：面向 Excel 的 CSV 内容与格式契约（R7、R9）
+
+- 使用 Python 标准库 `csv.writer`（默认 `excel` 方言：逗号 `,` 分隔、双引号 `"` 引用、`csv.QUOTE_MINIMAL`、`\r\n` 行尾），以 `encoding="utf-8-sig"`（带 UTF-8 BOM）与 `newline=""` 写出，确保 Excel 直接打开时正确分列且含非 ASCII 路径/文件名不乱码。
+- 文件采用**固定前导元信息键值区 + 1 个空行 + 7 列统计表**结构：
+  1. 第 1–5 行为固定 2 列元信息（键、值），顺序和内容如下：
+     - `run`：选中运行目录路径字符串（与终端 `Run:` 一致）；
+     - `file_count`：参与统计的文件数量（整数，与终端 `Files (N):` 计数一致）；
+     - `files`：按处理顺序以 `", "` 拼接的文件名列表（如 `best_result_a.pt, best_result_b.pt`，由 `csv.writer` 自动加引号防止在 Excel 中按逗号拆列）；
+     - `variance_definition`：固定字符串 `population (divide by N)`；
+     - `skipped_shared_parameters`：按字母序以 `", "` 拼接的跳过共享参数名（如 `delay`）；无跳过项时保留该行且值为空字符串 `""`，保证元信息行数恒定。
+  2. 第 6 行为空行（分隔元信息区块与统计表）。
+  3. 第 7 行为统计表表头：`group,parameter,count,mean,variance,max,min`。
+  4. 第 8 行起为统计数据行：按请求去重后的后缀顺序、组内参数字母序输出每项统计，保持原始单位与符号（与 S4 一致）；`count` 为整数，`mean`、`variance`、`max`、`min` 直接输出完整 float64 浮点字符串（不按 `.10g` 截断），便于在 Excel 中保留完整精度查看与再计算。
+
+### S8：写入顺序、失败保护、终端提示与模块边界（R7、R8、R10、R11、R12）
+
+- 执行顺序严格固定为：
+  1. 校验 `--output` 路径格式并执行 `os.path.lexists` 预检；
+  2. 执行 `_resolve_run` 与 `compute_statistics`（任一步失败均立即退出，不创建任何父目录或文件）；
+  3. 在内存缓冲（`io.StringIO`）中序列化完整 CSV 文本；
+  4. 调用 `output_path.parent.mkdir(parents=True, exist_ok=True)` 自动创建缺失父目录；
+  5. 以独占创建模式 `output_path.open("x", encoding="utf-8-sig", newline="")` 打开并一次性写入；仅在 `open("x")` 成功之后若写入抛出异常时，清理本次新建文件 `output_path.unlink(missing_ok=True)` 并继续抛出异常，确保绝不覆盖或删除已存在文件或并发写入方文件。
+- 写入成功后，终端 stdout **不再打印原有完整文本报告**，仅输出单行简短路径提示：`Saved CSV: <output_path>`，退出码 `0`。
+- `compute_statistics(paths, joint_groups)` 保持纯 CPU 计算契约不变（不打印、不写文件、不改签名与返回结构）；新增独立辅助函数承担 CSV 格式化与独占写入，不引入新第三方依赖。
+
+### 演进假设与限制
+
+- 同既有 S1–S5，不引入新依赖、不改变 `best_result_*.pt` schema、不启动仿真或 CUDA。
+- 采用前导元信息区块优先保证 Excel 直接打开的可读性；若外部脚本需用 `pandas.read_csv` 读取统计表部分，可固定跳过前 6 行（`skiprows=6`）。
+- 若目标路径中间段存在同名普通文件（例如 `file.txt/out.csv`），`mkdir` 抛出 `OSError` 并按退出码 `2` 报告，不修改原有文件。
+
+### 演进可测验收条件（A7–A10）
+
+| ID | 条件 | 需求 |
+| --- | --- | --- |
+| A7 | 未传 `--output` 时，现有 44 项 CPU 回归测试与终端完整输出零回归；`--help` 展示 `--output` 说明 | R7、R8 |
+| A8 | 传入 `--output <path.csv>` 时，自动创建缺失的多级父目录并写出合法 UTF-8 BOM + CRLF 的 Excel 兼容 CSV；前 5 行固定元信息、第 6 行空行、第 7 行表头与第 8+ 行完整 float64 统计值均与 `compute_statistics()` 结果完全一致（含空/非空 `skipped_shared_parameters` 及多文件逗号引号转义）；终端 stdout 仅输出 `Saved CSV: <path>` 单行且不含旧版统计表 | R7、R8、R9、R10 |
+| A9 | 目标 `.csv` 已存在（普通文件、同名目录或符号链接/悬空链接）时返回退出码 `2`、写 stderr、无 stdout，且已存在文件内容未被改动；空路径、末尾 `/` 或 `\`、非 `.csv` 后缀（含裸 `.csv`）返回退出码 `2`；输入或统计失败时不创建目标父目录也不写出文件；写入中途异常时清理本次新建半成品文件 | R10、R11 |
+| A10 | 在三份真实结果文件（`Isaac-Pace-Sevnce-X3mini-v0/best_results`）上实测导出 CSV，确认 5 行元信息 + 1 空行 + 1 表头 + 19 行统计数据（共 26 行，每行 `count=12`，`skipped_shared_parameters=delay`）且输入文件 SHA-256 不变；`README.md` 同步补充 `--output` 用法；全部验证在 CPU 执行且未修改工作区其他无关改动 | R7、R9、R12 |
+
+### 演进开放问题
+
+无开放设计问题；本演进规格与 [interfaces.md](interfaces.md) 演进契约整体提交审批，获批后进入 Plan 阶段。

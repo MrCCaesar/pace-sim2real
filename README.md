@@ -299,6 +299,17 @@ uv run tensorboard --logdir logs/pace-sim2real
   --joint_groups HAA HFE KFE WHEEL
 ```
 
+如需将统计结果与运行元信息保存为 `.csv` 文件（UTF-8 BOM、Excel 兼容格式，顶部固定 5 行元信息 + 空行 + 7 列完整 float64 统计表），可传入可选参数 `--output`：
+
+```bash
+.venv/bin/python scripts/pace/compute_statics.py \
+  --task Isaac-Pace-Sevnce-X3mini-v0 --folder_name best_results \
+  --joint_groups HAA HFE KFE WHEEL \
+  --output logs/pace-sim2real/Isaac-Pace-Sevnce-X3mini-v0/best_results/statistics.csv
+```
+
+指定 `--output` 且写入成功时，终端不再打印完整文本表格，仅输出单行 `Saved CSV: <路径>` 提示；目标 `.csv` 路径若已存在会报错拒绝覆盖，缺失的父目录会自动创建。
+
 脚本读取目录直接包含的全部 `best_result_*.pt`，按大小写敏感的关节名称后缀匹配。
 同一后缀的所有机器人、所有匹配关节原始参数值合并后，按“后缀 × 参数”输出
 `count mean variance max min`。方差为总体方差（除以 N），共享 `delay` 跳过并提示；

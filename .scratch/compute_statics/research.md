@@ -82,3 +82,54 @@ PY
 ## 本阶段执行边界
 
 本 Research 阶段仅阅读仓库和已安装库源码、检查三份真实文件并记录元数据；未执行生产脚本、测试、仿真或实验，未修改生产代码。阶段交接时等待用户审阅；随后用户已批准进入 Specify，详见 `status.md`。研究建议的历史内容保留，后续具体契约见 `spec.md` 和 `interfaces.md`。
+
+---
+
+## 演进研究：将统计结果保存至指定 CSV 文件（Approved，2026-12-09）
+
+状态：Approved（Research 于 2026-12-09 获用户“同意以上推荐方案，批准进入speicfy”批准）。已确认按推荐项进入 Specify 定案：方案 A 布局、`--output` 选项、完整 float64 精度、强制 `.csv` 扩展名、`utf-8-sig` + 标准 `csv.excel` 方言、独占写入与后置建目录；具体契约见 [spec.md](spec.md) 与 [interfaces.md](interfaces.md)。
+
+### 已确认事实与仓库证据
+
+- **已批准演进需求**：依据 [requirements.md](requirements.md) R7–R12，不改动现有统计计算与输入能力；CSV 导出为可选功能；写入成功时终端仅打印已写入文件路径作为简短提示；CSV 同时保存元信息与分组统计表，面向 Excel 直接打开；目标文件已存在时报错，父目录不存在时自动创建。
+- **统计脚本现有结构**：[compute_statics.py](../../scripts/pace/compute_statics.py)（130–134、165–193 行）中，`compute_statistics(paths, joint_groups)` 返回 `{"files": [...], "statistics": {...}, "skipped_shared_parameters": [...]}`，不打印也不写文件；运行目录 `folder` 由 `_resolve_run()` 在 `main()` 中返回；预期 `(OSError, ValueError)` 统一通过 `parser.error(str(exc))` 写 stderr 并以退出码 `2` 终止。
+- **仓库 CLI 输出选项先例**：同目录下全部支持指定输出文件的 PACE 脚本均采用 `--output`（类型为 `Path`）：
+  - [csv_data_converter.py](../../scripts/pace/csv_data_converter.py)（118 行）：`parser.add_argument("--output", type=Path)`
+  - [filter_chirp_data.py](../../scripts/pace/filter_chirp_data.py)（213 行）：`parser.add_argument("--output", type=Path, ...)`
+  - [replay.py](../../scripts/pace/replay.py)（41 行）：`parser.add_argument("--output", type=Path, ...)`
+  - 其中 `filter_chirp_data.py` 与 `replay.py` 将 `--output` 按当前工作目录直接作为路径使用；`csv_data_converter.py` 因有位置输入 CSV 文件而相对于输入文件目录解析。`compute_statics.py` 无位置输入文件，按当前工作目录解析（并展开 `~`，与 `PACE_ROOT` 习惯一致）更符合常规 CLI 预期。
+- **仓库防覆盖与安全写入先例**：
+  - [filter_chirp_data.py](../../scripts/pace/filter_chirp_data.py)（64–73、235–236 行）：在计算前使用 `os.path.lexists(output)` 快速检查（可覆盖普通文件、目录及悬空符号链接），最终使用独占创建模式 `path.open("x...")` 写入；仅在 `open("x...")` 成功后捕获异常并 `unlink(missing_ok=True)`，因此绝不会误删已存在文件或并发写入方的文件。
+  - [csv_data_converter.py](../../scripts/pace/csv_data_converter.py)（104–112 行）：通过 `tempfile.NamedTemporaryFile` + `os.link` 防覆盖，但 `os.link` 依赖文件系统硬链接支持（部分网络/共享/FAT 文件系统不支持）；对本脚本仅几十行的纯文本 CSV，先在内存中经 `io.StringIO` 生成完整内容，再以 `open("x", ...)` 独占写入并保留异常清理，跨文件系统更稳健且无需临时文件。
+- **Python 标准库 `csv` 运行时核实**：
+  - 本地 `.venv/bin/python` 版本为 `Python 3.12.16`，标准库路径 `/home/sevnce-mr/.local/share/uv/python/cpython-3.12.16-linux-x86_64-gnu/lib/python3.12/csv.py`。
+  - 默认 `excel` 方言实测：`delimiter=','`、`quotechar='"'`、`lineterminator='\r\n'`、`quoting=csv.QUOTE_MINIMAL (0)`。无需引入 `pandas` 等新依赖。
+  - 仓库已有 UTF-8 BOM 使用先例：[csv_data_converter.py](../../scripts/pace/csv_data_converter.py)（60 行）使用 `open(..., encoding="utf-8-sig", newline="")`。
+
+### 可行方案对比与研究建议（Proposed）
+
+| 维度 | 可行备选与取舍 | 研究建议（待 Specify 确认） |
+| --- | --- | --- |
+| CSV 元信息布局（面向 Excel） | **A. 前导 2 列元信息键值区块 + 1 空行 + 7 列统计表**（`run`、`file_count`、`files`、`variance_definition`、`skipped_shared_parameters`，固定 5 行，无跳过参数时值为空）：Excel 打开版面清晰，数值列独立可排序/作图，逗号分隔文件名由 `csv.writer` 自动加引号不串列；固定行数也便于脚本按固定 `skiprows` 读取。<br>**B. 单表重复元信息列**（每行统计值后重复附带路径与文件列表）：满足严格二维矩形表与首行直接自动筛选，但长路径与文件列表在 Excel 中重复 19+ 行，极度冗长影响阅读。<br>**C. `#` 注释行 + 统计表**：Excel 不识别 `#` 注释，含逗号的文件列表会错误拆列，且键值挤在 A 列。 | 推荐 **方案 A**（固定前导元信息键值区 + 空行 + 统计表），最契合 Excel 直接阅读；若更偏好首行直接筛选/透视表，可在 Specify 改选方案 B。 |
+| 编码与换行 | **UTF-8 with BOM (`utf-8-sig`) + `newline=""` + `csv.excel` (`\r\n`)**：Excel 双击打开可自动识别 UTF-8，即使路径或文件名含中文/非 ASCII 字符也不乱码；Python `utf-8-sig` 与 `pandas` 均可无痛读取。<br>**纯 `utf-8`**：纯 ASCII 路径时表现相同，但一旦路径含中文，Windows/macOS Excel 直接打开会乱码。 | 推荐 **`utf-8-sig` + `newline=""` + 标准 `csv.writer`（`excel` 方言）**。 |
+| 数值精度 | **原始 float64 字符串**（直接把 Python `float` 交给 `csv.writer`，保留最短可逆浮点表示，约 15–17 位有效数字）：Excel 内部按双精度浮点存储（15 位有效数字），不人为损失 float64 归约精度，便于后续在 Excel 中继续计算。<br>**`.10g` 截断格式**（与终端 stdout 文本一致）：原始文本较短，但丢弃后 5 位有效数字。 | 推荐 **保留完整 float64 精度**（`count` 为整数，四项统计直接写 Python `float`）；若要求与终端显示逐字符完全一致，可在 Specify 选择 `.10g`。 |
+| CLI 选项名与路径校验 | **`--output`**：与同目录 `csv_data_converter.py`、`filter_chirp_data.py`、`replay.py` 保持一致。<br>**`--output_csv`**：语义更明确限定 CSV，且与本脚本 `--folder_name`/`--joint_groups` 风格贴近。<br>路径校验：展开 `~`、拒绝空字符串与非 `.csv` 扩展名（大小写不敏感，防止误指 `.pt` 或目录路径）。 | 推荐 **`--output`（或 `--output_csv`，待用户在 Specify 二选一）**，按当前工作目录解析并展开 `~`，要求非空且扩展名为 `.csv`（不区分大小写）。 |
+| 防覆盖与父目录创建时机 | **先校验与计算，最后建目录并独占写入**：先做路径格式校验与 `os.path.lexists(path)` 预检（避免已存在时白算或建目录）→ 执行 `_resolve_run` 与 `compute_statistics` → 在内存中经 `io.StringIO` 构建完整 CSV 文本 → `path.parent.mkdir(parents=True, exist_ok=True)` → `path.open("x", encoding="utf-8-sig", newline="")` 写入，仅在 `open("x")` 后写入失败时 `unlink(missing_ok=True)`。 | 推荐该四步顺序：既满足“文件存在报错、父目录不存在自动创建”，又能保证输入/统计报错时不留下多余空目录或残缺文件，且避免并发竞态误删已有文件。 |
+| 模块职责边界 | 保持 `compute_statistics(paths, joint_groups)` 纯计算签名与返回结构不变，新增独立 CSV 序列化/写入函数供 `main()` 调用和单测覆盖。 | 推荐保持 `compute_statistics()` 零变更，严格遵守 R7 与既有 44 项测试契约。 |
+
+### ADR 评估
+
+本次演进仅使用 Python 标准库 `csv` 为离线统计脚本增加可选文件导出，不涉及物理模型、辨识结果 schema 或跨模块架构变更，**无需新建 ADR**。
+
+### 假设与待 Specify 定案的问题
+
+- 假设：目标 `.csv` 路径的相对路径以进程当前工作目录为基准（而非 `PACE_ROOT` 或运行日志目录）；符号链接（含悬空链接）与同名目录均按“路径已存在”报错拒绝。
+- 待用户在进入 Specify 时一并确认/倾向的细节（未指定则按上述研究建议起草 `spec.md` / `interfaces.md`）：
+  1. CSV 布局：采用 **方案 A（顶部元信息键值区 + 空行 + 统计表）** 还是 **方案 B（每行重复元信息列的单表）**？
+  2. CLI 选项名：采用 **`--output`**（与同目录其他 PACE 脚本一致）还是 **`--output_csv`**？
+  3. 数值精度：CSV 保留 **完整 float64 精度** 还是沿用终端的 **`.10g`**？
+  4. 是否强制要求输出路径后缀为 `.csv`（不区分大小写）？
+
+### 演进研究执行边界
+
+本轮 Research 仅静态阅读仓库现有 PACE 脚本，并在 `.venv/bin/python` 上执行 1 条只读标准库 `csv.get_dialect('excel')` 核查命令；未修改任何生产代码、测试或 `README.md`，未运行 pytest 或任何仿真。

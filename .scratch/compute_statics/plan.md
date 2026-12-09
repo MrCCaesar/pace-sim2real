@@ -66,3 +66,65 @@ T1–T3 完成后先报告实施自检和剩余风险，等待用户明确批准
 ## 交付后清理
 
 用户在 Verify 通过后授权清理并本地提交。计划中 implementation.md 的实施记录已并入 verification.md；一次性探针及重复输出在保留关键证据后删除，不改变批准的任务或接口。
+
+---
+
+## 演进实施计划：将统计结果保存至指定 CSV 文件（Approved，2026-12-09）
+
+状态：Approved（用户在 Plan 交接后回复“授权进入 Implement”，批准 T4–T6 并授权 Implement；Verify 仍需另行批准）。
+
+### 已确认事实与边界
+
+- 严格按已批准的 S6–S8 与演进接口契约实施；不修改 `_load_parameters`、`compute_statistics`、`_result_files`、`_resolve_run` 的输入读取、校验与统计计算逻辑。
+- 生产修改限定于 `scripts/pace/compute_statics.py`，测试修改限定于 `tests/test_compute_statics.py`，文档修改限定于 `README.md`；阶段记录保存在本目录。
+- 不触碰工作区中已有的无关未提交改动（`.scratch/csv_reference_selection/*`、`x3mini/env_cfg.py`、`sample_period.py`、`test_csv_data_converter.py`、`scripts/newton_sim.py`）；不自动提交、推送或操作 GitHub Issue。
+- 按顺序执行 `T4 → T5 → T6`，无需并行代理。
+
+### 有界任务（T4–T6）
+
+| 任务 | 工作与完成标准 | 文件 | 依赖 / 验收 |
+| --- | --- | --- | --- |
+| T4 CSV 路径校验、导出函数与 CLI 集成 | 仅使用标准库 `csv`、`io`，新增 `_validate_output_path`（拒绝空串、尾 `/` 或 `\`、非 `.csv` 扩展名、裸 `.csv` 及 `os.path.lexists` 已存在路径）、`write_statistics_csv`（UTF-8 BOM + `csv.excel` + 固定 5 行元信息 + 空行 + 7 列完整 float64 统计表、先内存序列化再 `mkdir(parents=True, exist_ok=True)`、再 `open("x")` 独占写入并在写失败时仅清理本次新建文件），并在 `main()` 集成 `--output` 与单行 `Saved CSV: <path>` 提示，未传时完全保留原 stdout | `scripts/pace/compute_statics.py` | 无；A7、A8、A9 核心实现 |
+| T5 CPU 回归与边界单元测试 | 保留全部既有 44 项测试零删减；新增面向 A7–A9 的函数级、CLI 级及子进程级 CPU 测试，覆盖 Excel 兼容编码/换行/引号转义、完整 float64 精度、空/非空跳过共享参数、多级自动建目录、已存在文件/目录/符号链接防覆盖、非法路径、统计失败不建目录不落盘及中途写失败清理半成品 | `tests/test_compute_statics.py` | T4；A7、A8、A9 |
+| T6 文档同步与实施自检 | 在 `README.md` 统计小节补充 `--output` 用法与 CSV/防覆盖说明；在 CPU 上运行全量专项测试、Ruff 检查、真实三份结果文件临时目录导出核验（26 行、输入 SHA-256 不变）与 `git diff --check`；同步 `status.md` 交接等待 Verify 批准 | `README.md`、`.scratch/compute_statics/status.md` | T5；A10；汇总 A7–A9 |
+
+### T5 的测试义务
+
+- **CSV 格式与内容（A8）**：
+  - 核对输出原始字节以 UTF-8 BOM（`b"\xef\xbb\xbf"`）开头、行尾为 `\r\n`；
+  - 经 `encoding="utf-8-sig", newline=""` 用 `csv.reader` 解析：前 5 行依次为 `run`、`file_count`、`files`、`variance_definition`、`skipped_shared_parameters`，第 6 行为 `[]`，第 7 行为 `["group", "parameter", "count", "mean", "variance", "max", "min"]`，第 8+ 行与 `compute_statistics()` 输出逐项一致；
+  - 覆盖多文件 `files` 字段含逗号时的引号转义（`csv.reader` 解析后仍为单列）、含非 ASCII/中文路径、`skipped_shared_parameters` 非空与为空两种情况（为空时保留第 5 行且值列为 `""`）；
+  - 构造需超过 10 位有效数字的 float64 统计结果（如三分之一方差/均值），验证 CSV 写出完整 float64 精度且未经 `.10g` 截断；
+  - 覆盖自动创建多级不存在父目录、大小写不敏感 `.CSV` 后缀与 `~` 展开；
+  - 覆盖成功保存时 stdout 严格等于 `Saved CSV: <output_path>\n`（不含旧版 `Run:`/`Files`/`Variance:`/统计表文本），未传 `--output` 时既有 44 项测试全部通过（A7）。
+- **防覆盖与错误边界（A9）**：
+  - 目标路径已存在普通文件（确认返回码 2、空 stdout、stderr 含错误信息且原文件内容字节未变）；
+  - 目标路径为已存在同名目录、已存在符号链接及悬空符号链接（确认报错且不创建悬空目标）；
+  - 参数化非法 `--output`：`""`、`out.csv/`、`out.csv\\`、`out.txt`、`out.pt`、`.csv`；
+  - 父路径被已有普通文件阻塞（如 `blocker/out.csv`）；
+  - 输入文件缺失/校验失败/参数集合不一致时，指定的缺失父目录不会被创建、目标 CSV 不会被写出；
+  - 模拟 `open("x")` 成功后写入抛 `OSError`，确认清理了本次新建半成品文件且错误向上传播（CLI 返回 2、空 stdout）。
+- **真实子进程 CLI（A7–A9）**：
+  - 子进程执行 `--output <tmp>/nested/stats.csv` 返回 0，验证单行 stdout 与 CSV 内容；
+  - 对同一路径再次执行子进程返回 2，验证空 stdout、stderr 报错且已有 CSV 内容不变；
+  - `--help` 输出包含 `--output`。
+
+### T6 的检查命令（待 Implement 批准后执行）
+
+```sh
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 .venv/bin/python -m pytest -q --tb=short tests/test_compute_statics.py
+.venv/bin/python -m ruff check scripts/pace/compute_statics.py tests/test_compute_statics.py
+.venv/bin/python -m ruff format --check scripts/pace/compute_statics.py tests/test_compute_statics.py
+git diff --check
+```
+
+以及针对 `logs/pace-sim2real/Isaac-Pace-Sevnce-X3mini-v0/best_results` 三份真实文件的短程 CPU 导出核验：导出至临时目录（不写入仓库工作树），校验 26 行结构（5 元信息 + 1 空行 + 1 表头 + 19 行 `count=12` 数据、`skipped_shared_parameters=delay`）、与 `compute_statistics()` 全精度一致，并核对输入文件前后 SHA-256 不变。
+
+### Verify 交接（需另行批准）
+
+T4–T6 完成后汇报实施结果、精确命令输出与剩余风险，等待用户明确批准 **Verify** 后再复核并追加正式验收记录至 `verification.md`。
+
+### 假设与开放问题
+
+- 假设 `.venv` 中既有 `torch`、`pytest`、`ruff` 与真实测试数据目录仍可用；若缺失则如实报告。
+- 无开放设计或计划问题；待用户批准 T4–T6 后进入 Implement（此批准不包含 Verify、提交或推送授权）。

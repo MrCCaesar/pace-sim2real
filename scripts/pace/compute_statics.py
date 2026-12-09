@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import argparse
+import csv
+import io
 import math
 import os
 import pickle
@@ -19,6 +21,7 @@ import torch
 _DEFAULT_TASK = "Isaac-Pace-Anymal-D-v0"
 _DEFAULT_GROUPS = ("HAA", "HFE", "KFE", "WHEEL")
 _PATTERN = "best_result_*.pt"
+_VARIANCE_DEFINITION = "population (divide by N)"
 
 
 def _load_parameters(path: Path) -> dict[str, float]:
@@ -162,6 +165,49 @@ def _resolve_run(root: Path, task: str, folder_name: str | None) -> tuple[Path, 
     raise FileNotFoundError(f"No files matching {_PATTERN} under {searched}")
 
 
+def _validate_output_path(output: str | Path) -> Path:
+    if isinstance(output, str):
+        if not output or output.endswith(("/", "\\")):
+            raise ValueError(f"Output path must be a .csv file path: {output!r}")
+        path = Path(output)
+    else:
+        path = output
+    path = path.expanduser()
+    if path.suffix.lower() != ".csv" or path.name.lower() == ".csv":
+        raise ValueError(f"Output path must end with .csv: {path}")
+    if os.path.lexists(path):
+        raise FileExistsError(f"Output file already exists: {path}")
+    return path
+
+
+def write_statistics_csv(output_path: Path, run_folder: Path, report: dict[str, Any]) -> Path:
+    """Write pooled statistics and run metadata to a new Excel-friendly UTF-8 BOM CSV file."""
+    path = _validate_output_path(output_path)
+    buffer = io.StringIO(newline="")
+    writer = csv.writer(buffer, dialect="excel")
+    writer.writerow(["run", str(run_folder)])
+    writer.writerow(["file_count", len(report["files"])])
+    writer.writerow(["files", ", ".join(Path(file_path).name for file_path in report["files"])])
+    writer.writerow(["variance_definition", _VARIANCE_DEFINITION])
+    writer.writerow(["skipped_shared_parameters", ", ".join(report["skipped_shared_parameters"])])
+    writer.writerow([])
+    writer.writerow(["group", "parameter", "count", "mean", "variance", "max", "min"])
+    for group, parameters in report["statistics"].items():
+        for kind, row in parameters.items():
+            writer.writerow([group, kind, row["count"], row["mean"], row["variance"], row["max"], row["min"]])
+    content = buffer.getvalue()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Open exclusively before the cleanup block so an existing or racing file can never be unlinked.
+    stream = path.open("x", encoding="utf-8-sig", newline="")
+    try:
+        with stream:
+            stream.write(content)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return path
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", default=_DEFAULT_TASK, help="Task ID (namespace prefixes allowed).")
@@ -172,17 +218,27 @@ def main(argv: list[str] | None = None) -> int:
         default=list(_DEFAULT_GROUPS),
         help="Case-sensitive joint suffixes (default: %(default)s).",
     )
+    parser.add_argument("--output", help="Write statistics and metadata to a new .csv file.")
     args = parser.parse_args(argv)
     root = Path(os.environ.get("PACE_ROOT", Path(__file__).resolve().parents[2])).expanduser()
+    output_path: Path | None = None
     try:
+        if args.output is not None:
+            output_path = _validate_output_path(args.output)
         folder, paths = _resolve_run(root, args.task, args.folder_name)
         report = compute_statistics(paths, args.joint_groups)
+        if output_path is not None:
+            output_path = write_statistics_csv(output_path, folder, report)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
+    if output_path is not None:
+        print(f"Saved CSV: {output_path}")
+        return 0
+
     print(f"Run: {folder}")
     print(f"Files ({len(paths)}): {', '.join(path.name for path in paths)}")
-    print("Variance: population (divide by N)")
+    print(f"Variance: {_VARIANCE_DEFINITION}")
     if report["skipped_shared_parameters"]:
         print("Skipped shared parameters: " + ", ".join(report["skipped_shared_parameters"]))
     print("group parameter count mean variance max min")

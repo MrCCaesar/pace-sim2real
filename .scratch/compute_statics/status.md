@@ -1,6 +1,12 @@
 # 辨识参数分组统计状态
 
-- 当前阶段：Verify 已完成，A1–A6 全部通过。用户在 Implement 交接后回复“批准”，授权正式验收；正式记录见 `verification.md`。
+- 当前阶段：**演进任务（CSV 导出）Verify 已完成，A7–A10 全部通过（既有 A1–A6 零回归）**；正式验收与提交前 pre-commit 检查记录已追加至 `verification.md`。用户已授权运行 pre-commit、仅提交本次相关文件并推送至远程；工作区其他无关改动保持未暂存。
+- 实施与自检摘要（2026-12-09）：
+  - T4：[compute_statics.py](../../scripts/pace/compute_statics.py) 保持 `_load_parameters`、`compute_statistics`、`_result_files`、`_resolve_run` 零改动，仅以标准库 `csv`/`io` 新增 `_validate_output_path`、`write_statistics_csv` 与 CLI `--output` 集成（UTF-8 BOM + `csv.excel` + 固定 5 行元信息 + 空行 + 7 列全精度统计表、后置自动建父目录、`open("x")` 独占写入与写失败清理、成功仅输出单行 `Saved CSV: <path>`）。
+  - T5：[test_compute_statics.py](../../tests/test_compute_statics.py) 保留全部既有 44 项回归测试，新增 14 项（含参数化）覆盖 A7–A9 的函数/CLI/子进程 CPU 测试，合计 **58 项全部通过（5.92s）**。
+  - T6：[README.md](../../README.md) 已补充 `--output` 用法与说明；`ruff check` 与 `ruff format --check` 通过；`git diff --check` 无告警；三份真实结果文件（`Isaac-Pace-Sevnce-X3mini-v0/best_results`：`best_result_001.pt`、`best_result_002.pt`、`best_result_003.pt`）临时路径导出核验通过（26 行 = 5 元信息 + 1 空行 + 1 表头 + 19 行 `count=12` 全精度一致，`skipped_shared_parameters=delay`，输入文件前后 SHA-256 不变）。工作区无关改动保持未触碰。
+- 演进范围（2026-12-09）：免 Issue 方式，继续在 `.scratch/compute_statics/` 记录演进；不改变现有统计计算与输入功能，新增可选的 `.csv` 文件保存能力；指定保存 `.csv` 且成功时终端不保留原有完整文本输出、仅打印已写入文件路径作为简短提示；CSV 同时保存元信息与统计结果并面向 Excel 打开；目标文件已存在则报错，父目录不存在时自动创建。
+- 既有基线状态（commit `03c1395`）：原任务 Verify 已完成，A1–A6 全部通过。用户在 Implement 交接后回复“批准”，授权正式验收；正式记录见 `verification.md`。
 - 用户明确豁免本任务的 Issue 关联与新建要求，工作文档保存在 `.scratch/compute_statics/`。
 - 已确认跨机器人实例、跨同后缀关节合并参数的统计口径，详见 `requirements.md`。
 - Explore 时已定位脚本和指定目录中的三个结果文件；脚本当时是用户原有的未完成状态。
